@@ -260,6 +260,7 @@ def canonicalize_cfx(source: str) -> str:
     _strip_volatile_and_cosmetic_attrs(root)
     _strip_layout_only_elements(root)
     _unwrap_decorative_spans(root)
+    _move_emphasis_boundary_spaces(root)
     _normalize_inline_whitespace(root)
     _normalize_pre_code(root)
     _strip_cosmetic_code_params(root)
@@ -1165,6 +1166,34 @@ def _trim_inline_endpoints(root: ET._Element) -> None:
                 last.tail = last.tail.rstrip()
                 if not last.tail:
                     last.tail = None
+
+
+def _move_emphasis_boundary_spaces(root: ET._Element) -> None:
+    """Match Markdown's placement of whitespace outside emphasis delimiters."""
+
+    for el in reversed(list(root.iter("strong", "em"))):
+        parent = el.getparent()
+        if el.attrib or parent is None or parent.tag not in _NORMALIZE_TEXT_TAGS or _is_inside_pre(el):
+            continue
+        leading = el.text or ""
+        trimmed = leading.lstrip(" \t\r\n")
+        if trimmed != leading:
+            space = leading[: len(leading) - len(trimmed)]
+            prev = el.getprevious()
+            if prev is None:
+                parent.text = (parent.text or "") + space
+            else:
+                prev.tail = (prev.tail or "") + space
+            el.text = trimmed
+        last = el[-1] if len(el) else None
+        trailing = (last.tail if last is not None else el.text) or ""
+        trimmed = trailing.rstrip(" \t\r\n")
+        if trimmed != trailing:
+            el.tail = trailing[len(trimmed) :] + (el.tail or "")
+            if last is None:
+                el.text = trimmed
+            else:
+                last.tail = trimmed
 
 
 def _normalize_inline_whitespace(element: ET._Element) -> None:
