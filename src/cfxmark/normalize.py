@@ -22,7 +22,7 @@ import re
 
 import lxml.etree as ET
 
-from cfxmark.parsers.cfx import _parse_fragment_to_element
+from cfxmark.parsers.cfx import _CELL_BLOCK_BOUNDARY, _flatten_cell_children, _parse_fragment_to_element
 from cfxmark.presentation import parse_cell_background
 from cfxmark.xml_ns import (
     AC_URI,
@@ -257,6 +257,7 @@ def canonicalize_cfx(source: str) -> str:
     """
 
     root = _parse_fragment_to_element(source)
+    _unwrap_divs_in_cells(root)
     _strip_volatile_and_cosmetic_attrs(root)
     _strip_layout_only_elements(root)
     _unwrap_decorative_spans(root)
@@ -267,7 +268,6 @@ def canonicalize_cfx(source: str) -> str:
     _normalize_code_span_pipes(root)
     _split_headings_at_break(root)
     _promote_header_row_to_thead(root)
-    _unwrap_divs_in_cells(root)
     _flatten_paragraphs_in_table_cells(root)
     _flatten_singleton_paragraph_in_mixed_li(root)
     _strip_trailing_breaks(root)
@@ -482,29 +482,60 @@ def _promote_header_row_to_thead(root: ET._Element) -> None:
         table.insert(table_index, thead)
 
 
+def _append_cell_break(cell: ET._Element, children: list[ET._Element]) -> None:
+    if children:
+        last = children[-1]
+        last.tail = (last.tail or "").rstrip()
+    elif cell.text:
+        cell.text = cell.text.rstrip()
+    children.append(ET.Element("br"))
+
+
 def _unwrap_divs_in_cells(root: ET._Element) -> None:
-    """Unwrap ``<div>`` elements that live inside table cells.
+    """Resolve the parser's transparent-div boundaries before scrubbing attributes."""
 
-    Confluence's editor wraps cell content in
-    ``<div class="content-wrapper">`` (or generic ``<div>``) for
-    layout purposes. The wrapper has no semantic role and Markdown
-    table cells cannot represent it, so canonicalization unwraps the
-    div and promotes its children to direct cell children.
-    """
+    for cell in root.iter("td", "th"):
+        items = _flatten_cell_children(cell)
+        if _CELL_BLOCK_BOUNDARY not in items:
+            continue
+        for child in list(cell):
+            cell.remove(child)
+        cell.text = cell.text if cell.text and cell.text.strip() else None
+        children: list[ET._Element] = []
+        boundary = False
 
-    for cell in list(root.iter()):
-        if not isinstance(cell.tag, str):
-            continue
-        if strip_ns(cell.tag) not in ("td", "th"):
-            continue
-        # Iteratively unwrap divs until none remain at the top of the
-        # cell. (Nested divs flatten as we keep finding new ones.)
-        while True:
-            divs = [c for c in cell if isinstance(c.tag, str) and strip_ns(c.tag) == "div"]
-            if not divs:
-                break
-            for div in divs:
-                _splice_children(cell, div)
+        for item in items:
+            if item is _CELL_BLOCK_BOUNDARY:
+                boundary = True
+                continue
+            if isinstance(item, ET._Element) and not isinstance(item.tag, str):
+                item = item.tail or ""
+                if not item.strip():
+                    continue
+            if isinstance(item, ET._Element) and strip_ns(item.tag) == "p":
+                if len(item) or item.text:
+                    if children or cell.text:
+                        _append_cell_break(cell, children)
+                    cell.text = _append_inline_text(children, cell.text, item.text or "")
+                    children.extend(item)
+                    boundary = False
+                if item.tail and item.tail.strip():
+                    _append_cell_break(cell, children)
+                    children[-1].tail = item.tail
+                    boundary = False
+                continue
+            if boundary and (children or cell.text):
+                if not children or children[-1].tag != "br" or children[-1].tail:
+                    _append_cell_break(cell, children)
+            boundary = False
+            if isinstance(item, str):
+                cell.text = _append_inline_text(children, cell.text, item)
+            else:
+                assert isinstance(item, ET._Element)
+                if item.tail and not item.tail.strip():
+                    item.tail = None
+                children.append(item)
+        cell.extend(children)
 
 
 def _flatten_paragraphs_in_table_cells(root: ET._Element) -> None:
